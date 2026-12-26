@@ -552,15 +552,29 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             };
         }
 
-        let mut uncovered = total_large;
-        for buffer in self.data_buffers().iter() {
-            uncovered = uncovered.saturating_sub(buffer.len());
-            if uncovered == 0 {
-                break;
+        if let [buffer] = self.buffers.as_ref() {
+            if total_large > buffer.len() {
+                return self.clone();
             }
-        }
-        if uncovered != 0 {
-            return self.retain_referenced_buffers();
+        } else {
+            // An unreferenced buffer must not hide the cost of copying shared views.
+            let mut buffer_indices = vec![None; self.buffers.len()];
+            let mut uncovered = total_large;
+            for &view in self.views() {
+                if view as u32 > MAX_INLINE_VIEW_LEN {
+                    let index = ByteView::from(view).buffer_index as usize;
+                    if buffer_indices[index].is_none() {
+                        buffer_indices[index] = Some(0);
+                        uncovered = uncovered.saturating_sub(self.buffers[index].len());
+                        if uncovered == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if uncovered != 0 {
+                return self.retain_referenced_buffers(buffer_indices);
+            }
         }
 
         let (views_buf, data_blocks) = if total_large <= max_buffer_size {
@@ -659,14 +673,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         unsafe { GenericByteViewArray::new_unchecked(views_scalar, data_blocks.into(), nulls) }
     }
 
-    fn retain_referenced_buffers(&self) -> Self {
-        let mut buffer_indices = vec![None; self.buffers.len()];
-        for &view in self.views() {
-            if view as u32 > MAX_INLINE_VIEW_LEN {
-                buffer_indices[ByteView::from(view).buffer_index as usize] = Some(0);
-            }
-        }
-
+    fn retain_referenced_buffers(&self, mut buffer_indices: Vec<Option<u32>>) -> Self {
         let mut compacted = self.clone();
         if buffer_indices.iter().all(Option::is_some) {
             return compacted;
@@ -1480,6 +1487,26 @@ mod tests {
         assert_eq!(view.buffer_index, 0);
         assert_eq!(view.offset, 2);
         assert_eq!(collected.views()[..3], [u128::from(view); 3]);
+    }
+
+    #[test]
+    fn test_gc_ignores_unreferenced_buffers_when_comparing_copy_size() {
+        let live = Buffer::from(vec![1u8; 13]);
+        let mut builder = BinaryViewBuilder::new();
+        let dead_index = builder.append_block(Buffer::from(vec![0u8; 26]));
+        let live_index = builder.append_block(live.clone());
+        builder.try_append_view(dead_index, 0, 13).unwrap();
+        for _ in 0..2 {
+            builder.try_append_view(live_index, 0, 13).unwrap();
+        }
+        let array = builder.finish().slice(1, 2);
+
+        let collected = array.gc();
+
+        assert!(collected.iter().eq(array.iter()));
+        assert_eq!(collected.data_buffers().len(), 1);
+        assert_eq!(collected.data_buffers()[0].len(), 13);
+        assert!(collected.data_buffers()[0].ptr_eq(&live));
     }
 
     /// 1) Empty array: no elements, expect gc to return empty with no data buffers
